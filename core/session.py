@@ -32,6 +32,14 @@ def save_session(state: AlgoState, mode: str):
         "call_pos":    state.call_pos.to_dict() if state.call_pos else None,
         "put_pos":     state.put_pos.to_dict()  if state.put_pos  else None,
         "fsm":         state.fsm.name,
+        "pending_put_reentry": (
+            [state.pending_put_reentry.level, state.pending_put_reentry.tolerance]
+            if state.pending_put_reentry else None
+        ),
+        "pending_call_reentry": (
+            [state.pending_call_reentry.level, state.pending_call_reentry.tolerance]
+            if state.pending_call_reentry else None
+        ),
     }
     try:
         with open(config.SESSION_FILE, "w", encoding="utf-8") as f:
@@ -102,6 +110,12 @@ def restore_state(state: AlgoState, session: dict, live_positions: list[dict]) -
         from datetime import date
         if session.get("date") == str(date.today()):
             state.daily_pnl = session["daily_pnl"]
+
+    for key in ("pending_put_reentry", "pending_call_reentry"):
+        raw = session.get(key)
+        if raw:
+            setattr(state, key, SRLevel(*raw))
+            log.info(f"Restored {key}: {getattr(state, key)}")
 
     if restored:
         _sync_fsm(state)

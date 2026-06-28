@@ -55,22 +55,67 @@ def put_entry_after_call_exit(close: float, last_res: SRLevel) -> bool:
 
 def call_entry_after_put_exit(close: float, resistance: SRLevel) -> bool:
     """CALL after PUT SL or bounce: close >= resistance + 1.2x tolerance."""
+    return call_reentry_after_sl(close, resistance)
+
+def put_reentry_after_sl(close: float, support: SRLevel) -> bool:
+    """PUT re-entry after PUT SL: close < support - 1.2x tolerance."""
+    return close < support.level - config.ENTRY_FILTER_MULT * support.tol(config.TOLERANCE)
+
+def call_reentry_after_sl(close: float, resistance: SRLevel) -> bool:
+    """CALL re-entry after CALL SL: close >= resistance + 1.2x tolerance."""
     return close >= resistance.level + config.ENTRY_FILTER_MULT * resistance.tol(config.TOLERANCE)
+
+def advance_put_reentry_ladder(close: float, ref: SRLevel,
+                               levels: list[SRLevel]) -> SRLevel:
+    """
+    While waiting for PUT re-entry, each broken resistance above the current
+    support reference becomes the new support ref (same ladder rule as an
+    open PUT leg trailing upward).  E.g. after SL at S=23335, close > 23372
+    advances ref to 23372; re-entry gate becomes 23372 - 1.2x tol.
+    """
+    while True:
+        above = [r for r in levels if r.level > ref.level]
+        if not above:
+            break
+        nxt = min(above, key=lambda x: x.level)
+        if close > nxt.level:
+            ref = nxt
+        else:
+            break
+    return ref
+
+def advance_call_reentry_ladder(close: float, ref: SRLevel,
+                                levels: list[SRLevel]) -> SRLevel:
+    """
+    Mirror of advance_put_reentry_ladder: while waiting for CALL re-entry,
+    each broken support below the current resistance reference becomes the
+    new resistance ref.  Re-entry gate = ref + 1.2x tol.
+    """
+    while True:
+        below = [r for r in levels if r.level < ref.level]
+        if not below:
+            break
+        nxt = max(below, key=lambda x: x.level)
+        if close < nxt.level:
+            ref = nxt
+        else:
+            break
+    return ref
 
 def put_opposite_trigger(close: float, call_resistance: SRLevel,
                          sr_levels: list[SRLevel]) -> bool:
     """
-    PUT entry while CALL_ONLY (Case-II): price falls through a support level
-    that sits below the open CALL's tracked resistance, by 1.0x tolerance.
-    Does NOT use R-1.2x (that rule applies only after CALL SL via
-    put_entry_after_call_exit). Ignores levels at/above CALL resistance so
-    e.g. 24000-11 cannot fire PUT while spot is still below R 23956.
+    PUT entry while CALL_ONLY (Case-II): support below CALL's tracked
+    resistance broken at 1.2x tolerance (e.g. 23900 - 1.2x11 = 23886.8).
+    R-1.2x after CALL SL uses put_entry_after_call_exit() separately.
     """
     cap = call_resistance.level
+    mult = config.ENTRY_FILTER_MULT
     for sup in sr_levels:
         if sup.level >= cap:
             continue
-        if sup.level > close and close < sup.level - sup.tol(config.TOLERANCE):
+        tol = mult * sup.tol(config.TOLERANCE)
+        if sup.level > close and close < sup.level - tol:
             return True
     return False
 
@@ -78,18 +123,20 @@ def call_opposite_trigger(close: float, put_resistance: SRLevel,
                           put_support: SRLevel,
                           sr_levels: list[SRLevel]) -> bool:
     """
-    CALL entry while PUT_ONLY:
-      1) Bounce: close >= PUT's own resistance + 1.2x tolerance
-      2) Case-II mirror: resistance above PUT support broken at 1.0x tol
+    CALL entry while PUT_ONLY: resistance confirmed at 1.2x tolerance —
+    PUT's own R + 1.2x (e.g. 23956 + 13.2 = 23969.2), or any resistance
+    above PUT support broken at the same 1.2x threshold (Case-II mirror).
     """
+    mult = config.ENTRY_FILTER_MULT
     if close >= (put_resistance.level
-                 + config.ENTRY_FILTER_MULT * put_resistance.tol(config.TOLERANCE)):
+                 + mult * put_resistance.tol(config.TOLERANCE)):
         return True
     floor = put_support.level
     for res in sr_levels:
         if res.level <= floor:
             continue
-        if res.level < close and close > res.level + res.tol(config.TOLERANCE):
+        tol = mult * res.tol(config.TOLERANCE)
+        if res.level < close and close > res.level + tol:
             return True
     return False
 

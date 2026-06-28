@@ -16,6 +16,8 @@ from core.sr_engine import (
     resistance_broken, support_broken,
     call_sl, put_sl, call_sl_hit, put_sl_hit,
     put_entry_after_call_exit, call_entry_after_put_exit,
+    put_reentry_after_sl, call_reentry_after_sl,
+    advance_put_reentry_ladder, advance_call_reentry_ladder,
     put_opposite_trigger, call_opposite_trigger,
     is_inverted_green_hammer, is_red_hanging_man,
     select_call_strike, select_put_strike,
@@ -117,8 +119,14 @@ class AlgoEngine:
             self._force_exit("PNL_LIMIT")
             return
 
+        self._update_reentry_ladders(candle)
+
         fsm = s.fsm
-        if   fsm == FSMState.NO_POSITION: pass
+        if   fsm == FSMState.NO_POSITION:
+            if s.pending_put_reentry is not None and not s.has_put():
+                self._check_put_trigger(candle)
+            if s.pending_call_reentry is not None and not s.has_call():
+                self._check_call_trigger(candle)
         elif fsm == FSMState.CALL_ONLY:
             self._proc_call(candle)
             self._check_put_trigger(candle)
@@ -271,25 +279,55 @@ class AlgoEngine:
         else:
             log.info(f"HAMMER NOT confirmed ({close}<={trig}) -> SL holds")
 
-    # ── Case-II opposite-side triggers (while exactly one leg open) ─────────
+    # ── Case-II opposite-side + gated same-side re-entry after SL ─────────────
     #
-    # PUT while CALL_ONLY (Case-II): support below CALL's own resistance
-    # broken downward at 1.0x tolerance — NOT any level in the list, and NOT
-    # R-1.2x (that applies only after CALL SL in _call_sl_hit).
-    #
-    # CALL while PUT_ONLY: PUT's own resistance + 1.2x tolerance (bounce), or
-    # Case-II mirror — resistance above PUT support broken at 1.0x tolerance.
-    #
-    # Does NOT apply when flat or when both sides are open.
+    # First opposite entry (Case-II): 1.2x break vs open leg's R/S ladder.
+    # After a leg exits via SL, same-side re-entry is BLOCKED until price
+    # breaks the current ladder support/resistance reference by 1.2x:
+    #   PUT re-entry: close < ref_support - 1.2x tol
+    #   CALL re-entry: close >= ref_resistance + 1.2x tol
+    # The ref advances with market (R broken -> new S ref for PUT; S broken
+    # -> new R ref for CALL) via _update_reentry_ladders().
+    # While a pending re-entry gate is active, Case-II opposite scan is skipped.
+
+    def _update_reentry_ladders(self, candle: Candle):
+        s = self.state
+        close = candle.close
+        if s.pending_put_reentry is not None:
+            old = s.pending_put_reentry
+            new = advance_put_reentry_ladder(close, old, s.sr_levels)
+            if new.level != old.level:
+                gate = new.level - config.ENTRY_FILTER_MULT * new.tol(config.TOLERANCE)
+                log.info(f"PUT re-entry ladder: S {old.level} -> {new.level} "
+                         f"(gate={gate:.2f})")
+                s.pending_put_reentry = new
+        if s.pending_call_reentry is not None:
+            old = s.pending_call_reentry
+            new = advance_call_reentry_ladder(close, old, s.sr_levels)
+            if new.level != old.level:
+                gate = new.level + config.ENTRY_FILTER_MULT * new.tol(config.TOLERANCE)
+                log.info(f"CALL re-entry ladder: R {old.level} -> {new.level} "
+                         f"(gate={gate:.2f})")
+                s.pending_call_reentry = new
 
     def _check_put_trigger(self, candle: Candle):
         s = self.state
         if s.has_put():
             return
+        close = candle.close
+
+        if s.pending_put_reentry is not None:
+            ref = s.pending_put_reentry
+            gate = ref.level - config.ENTRY_FILTER_MULT * ref.tol(config.TOLERANCE)
+            if put_reentry_after_sl(close, ref):
+                log.info(f"PUT REENTRY after SL: close={close:.2f} < S={ref.level} "
+                         f"-1.2x (gate={gate:.2f})")
+                self._enter_put(close, "PUT_REENTRY_AFTER_SL")
+            return
+
         pos = s.call_pos
         if pos is None or pos.own_resistance is None:
             return
-        close = candle.close
         if not put_opposite_trigger(close, pos.own_resistance, s.sr_levels):
             return
         log.info(f"OPPOSITE-SIDE PUT (Case-II): close={close:.2f} broke support "
@@ -300,10 +338,20 @@ class AlgoEngine:
         s = self.state
         if s.has_call():
             return
+        close = candle.close
+
+        if s.pending_call_reentry is not None:
+            ref = s.pending_call_reentry
+            gate = ref.level + config.ENTRY_FILTER_MULT * ref.tol(config.TOLERANCE)
+            if call_reentry_after_sl(close, ref):
+                log.info(f"CALL REENTRY after SL: close={close:.2f} >= R={ref.level} "
+                         f"+1.2x (gate={gate:.2f})")
+                self._enter_call(close, "CALL_REENTRY_AFTER_SL")
+            return
+
         pos = s.put_pos
         if pos is None or pos.own_resistance is None or pos.own_support is None:
             return
-        close = candle.close
         if not call_opposite_trigger(close, pos.own_resistance, pos.own_support,
                                      s.sr_levels):
             return
@@ -318,22 +366,28 @@ class AlgoEngine:
     # ── SL execution + auto reverse ───────────────────────────────────────────
 
     def _call_sl_hit(self, close: float, pos: Position):
-        # own_support at exit is the resistance that was broken (e.g. 24000)
         ref = pos.own_support
+        if ref is not None:
+            self.state.pending_call_reentry = ref
+            log.info(f"CALL SL exit — CALL re-entry gated at R={ref.level}+1.2x")
         self._exit_call(close, "SL_HIT")
-        if self.state.has_put(): return
+        if self.state.has_put():
+            return
         if ref and put_entry_after_call_exit(close, ref):
             self._enter_put(close, "AUTO_AFTER_CALL_SL")
 
     def _put_sl_hit(self, close: float, pos: Position):
-        # Use PUT's tracked resistance at exit (e.g. 23956 after ladder trail).
-        # CALL enters when close >= that R + 1.2x tol — same rule as opposite-side
-        # CALL while PUT is open; NOT the frozen entry_resistance (24000).
-        ref = pos.own_resistance
+        ref_res = pos.own_resistance
+        ref_sup = pos.own_support
+        if ref_sup is not None:
+            self.state.pending_put_reentry = ref_sup
+            gate = ref_sup.level - config.ENTRY_FILTER_MULT * ref_sup.tol(config.TOLERANCE)
+            log.info(f"PUT SL exit — PUT re-entry gated at S={ref_sup.level}-1.2x "
+                     f"(gate={gate:.2f})")
         self._exit_put(close, "SL_HIT")
         if self.state.has_call():
             return
-        if ref and call_entry_after_put_exit(close, ref):
+        if ref_res and call_entry_after_put_exit(close, ref_res):
             self._enter_call(close, "AUTO_AFTER_PUT_SL")
 
     # ── Entry / exit ──────────────────────────────────────────────────────────
@@ -351,6 +405,7 @@ class AlgoEngine:
         pos.entry_resistance = pos.own_resistance
         pos.entry_support    = pos.own_support
         s.call_pos = pos
+        s.pending_call_reentry = None
         self._sync_fsm()
         tg.alert_buy("CALL", strike, pos.entry_price, spot,
                      s.index_key, pos.quantity, reason, mode=s.mode)
@@ -370,6 +425,7 @@ class AlgoEngine:
         pos.entry_support    = pos.own_support
         pos.entry_resistance = pos.own_resistance
         s.put_pos = pos
+        s.pending_put_reentry = None
         self._sync_fsm()
         tg.alert_buy("PUT", strike, pos.entry_price, spot,
                      s.index_key, pos.quantity, reason, mode=s.mode)
@@ -401,6 +457,8 @@ class AlgoEngine:
         log.info(f"PUT CLOSED pnl=Rs{pnl:,.2f} total=Rs{s.daily_pnl:,.2f}")
 
     def _force_exit(self, reason: str = ""):
+        self.state.pending_put_reentry = None
+        self.state.pending_call_reentry = None
         extra = self.client.force_sell_all(self.state)
         self.state.daily_pnl += extra
         self.state.fsm        = FSMState.FORCE_EXIT
